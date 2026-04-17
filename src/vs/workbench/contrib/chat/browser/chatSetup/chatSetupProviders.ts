@@ -56,6 +56,7 @@ import { IDefaultAccountService } from '../../../../../platform/defaultAccount/c
 import { IHostService } from '../../../../services/host/browser/host.js';
 import { IOutputService } from '../../../../services/output/common/output.js';
 import { IExtensionsWorkbenchService } from '../../../extensions/common/extensions.js';
+import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
 
 const defaultChat = {
 	extensionId: product.defaultChatAgent?.extensionId ?? '',
@@ -69,6 +70,8 @@ const ToolsAgentContextKey = ContextKeyExpr.and(
 	ContextKeyExpr.equals(`config.${ChatConfiguration.AgentEnabled}`, true),
 	ContextKeyExpr.not(`previewFeaturesDisabled`) // Set by extension
 );
+
+const SIGNED_OUT_LIMITED_WARNING_STORAGE_KEY = 'chat.signedOutLimitedCopilotWarningShown';
 
 export class SetupAgent extends Disposable implements IChatAgentImplementation {
 
@@ -201,6 +204,7 @@ export class SetupAgent extends Disposable implements IChatAgentImplementation {
 		@IOutputService private readonly outputService: IOutputService,
 		@IExtensionsWorkbenchService private readonly extensionsWorkbenchService: IExtensionsWorkbenchService,
 		@ICommandService private readonly commandService: ICommandService,
+		@IStorageService private readonly storageService: IStorageService,
 	) {
 		super();
 
@@ -256,6 +260,11 @@ export class SetupAgent extends Disposable implements IChatAgentImplementation {
 	}
 
 	private async doInvoke(request: IChatAgentRequest, progress: (part: IChatProgress) => void, chatService: IChatService, languageModelsService: ILanguageModelsService, chatWidgetService: IChatWidgetService, chatAgentService: IChatAgentService, languageModelToolsService: ILanguageModelToolsService, defaultAccountService: IDefaultAccountService): Promise<IChatAgentResult> {
+		if (this.shouldBypassSetupForSignedOutRequest(request, languageModelsService)) {
+			this.maybeShowSignedOutLimitedCopilotWarning(progress);
+			return this.doInvokeWithoutSetup(request, progress, chatService, languageModelsService, chatWidgetService, chatAgentService, languageModelToolsService);
+		}
+
 		if (
 			!this.context.state.completed ||									// Setup not completed
 			this.context.state.disabled ||										// Extension disabled: run setup to enable
@@ -270,6 +279,53 @@ export class SetupAgent extends Disposable implements IChatAgentImplementation {
 		}
 
 		return this.doInvokeWithoutSetup(request, progress, chatService, languageModelsService, chatWidgetService, chatAgentService, languageModelToolsService);
+	}
+
+	private shouldBypassSetupForSignedOutRequest(request: IChatAgentRequest, languageModelsService: ILanguageModelsService): boolean {
+		if (this.context.state.entitlement !== ChatEntitlement.Unknown || this.chatEntitlementService.anonymous) {
+			return false;
+		}
+
+		const requiresGitHubSignIn = (modelId: string): boolean | undefined => {
+			const model = languageModelsService.lookupLanguageModel(modelId);
+			if (!model) {
+				return undefined;
+			}
+
+			const providerLabel = model.auth?.providerLabel;
+			if (!providerLabel) {
+				return false;
+			}
+
+			return providerLabel.toLowerCase() === defaultChat.provider.default.name.toLowerCase();
+		};
+
+		// Explicitly selected models that require GitHub auth should preserve existing sign-in behavior.
+		if (request.model && requiresGitHubSignIn(request.model) === true) {
+			return false;
+		}
+
+		// Allow signed-out users to proceed when at least one model does not require GitHub auth.
+		for (const modelId of languageModelsService.getLanguageModelIds()) {
+			if (requiresGitHubSignIn(modelId) === false) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	private maybeShowSignedOutLimitedCopilotWarning(progress: (part: IChatProgress) => void): void {
+		if (this.storageService.getBoolean(SIGNED_OUT_LIMITED_WARNING_STORAGE_KEY, StorageScope.PROFILE, false)) {
+			return;
+		}
+
+		progress({
+			kind: 'warning',
+			content: new MarkdownString(localize('signedOutCopilotLimitedWarning', "You're signed out of {0}. Copilot cloud features are limited, but you can still use configured and locally available language models.", defaultChat.provider.default.name))
+		});
+
+		this.storageService.store(SIGNED_OUT_LIMITED_WARNING_STORAGE_KEY, true, StorageScope.PROFILE, StorageTarget.USER);
 	}
 
 	private async doInvokeWithoutSetup(request: IChatAgentRequest, progress: (part: IChatProgress) => void, chatService: IChatService, languageModelsService: ILanguageModelsService, chatWidgetService: IChatWidgetService, chatAgentService: IChatAgentService, languageModelToolsService: ILanguageModelToolsService): Promise<IChatAgentResult> {
